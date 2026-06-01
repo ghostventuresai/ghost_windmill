@@ -76,6 +76,7 @@
 		type DataTableSettingsType
 	} from '$lib/components/workspaceSettings/DataTableSettings.svelte'
 	import WorkspaceDependenciesSettings from '$lib/components/workspaceSettings/WorkspaceDependenciesSettings.svelte'
+	import DeployToHub from '$lib/components/workspaceSettings/DeployToHub.svelte'
 	import SettingsFooter from '$lib/components/workspaceSettings/SettingsFooter.svelte'
 	import WorkspaceRulesets from '$lib/components/workspaceSettings/WorkspaceRulesets.svelte'
 	import SettingCard from '$lib/components/instanceSettings/SettingCard.svelte'
@@ -297,6 +298,7 @@
 			| 'dependencies'
 			| 'rulesets'
 			| 'shared_ui'
+			| 'hub'
 		// Both 'slack' and 'teams' URLs map to 'slack' tab
 		if (selectedTab === 'teams') {
 			return 'slack'
@@ -1100,6 +1102,12 @@
 					aiId: 'workspace-settings-rulesets',
 					aiDescription: 'Protection Rulesets workspace settings',
 					isEE: true
+				},
+				{
+					id: 'hub',
+					label: 'Deploy to Hub',
+					aiId: 'workspace-settings-hub',
+					aiDescription: 'Publish this workspace to the Hub'
 				}
 			]
 		},
@@ -1889,8 +1897,8 @@ export async function main(
 							<WorkspaceDependenciesSettings />
 						{:else if tab == 'default_app'}
 							<SettingsPageHeader
-								title="Workspace default app"
-								description="If configured, users who are operators in this workspace will be redirected to this app automatically when logging into this workspace. Make sure the default app is shared with all the operators of this workspace before turning this feature on."
+								title="Apps"
+								description="Workspace-level settings for apps: default app for operators, and rate limiting for public (anonymous) app executions."
 								link="https://www.windmill.dev/docs/apps/default_app"
 							/>
 							{#if !$enterpriseLicense}
@@ -1903,7 +1911,11 @@ export async function main(
 									before turning this feature on.
 								</Alert>
 							{/if}
-							<SettingCard label="App" class="mt-6">
+							<SettingCard
+								label="Default app"
+								description="If configured, users who are operators in this workspace will be redirected to this app automatically when logging into this workspace."
+								class="mt-6"
+							>
 								<ScriptPicker bind:scriptPath={workspaceDefaultAppPath} itemKind="app" clearable />
 							</SettingCard>
 
@@ -1977,6 +1989,14 @@ export async function main(
 								saveLabel="Save & Re-encrypt workspace"
 								disabled={!!encryptionKeyValidationError || workspaceReencryptionInProgress}
 							/>
+						{:else if tab == 'hub'}
+							<SettingsPageHeader
+								title="Deploy to Hub"
+								description="Publish this workspace to the Hub. Each deploy bundles every script, flow, app and resource and pushes them as a new version."
+							/>
+							<div class="mt-4">
+								<DeployToHub />
+							</div>
 						{:else if tab == 'shared_ui'}
 							<SharedUiSettings />
 						{:else if tab == 'trashbin'}
