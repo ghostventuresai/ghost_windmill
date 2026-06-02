@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { ScriptService, type NewScript, type NewScriptWithDraft, DraftService } from '$lib/gen'
+	import { ScriptService, type NewScript, type Script } from '$lib/gen'
 
-	import { initialArgsStore, workspaceStore } from '$lib/stores'
+	import { initialArgsStore, userStore, workspaceStore } from '$lib/stores'
 	import ScriptBuilder from '$lib/components/ScriptBuilder.svelte'
 	import { editPathFor, invalidate } from '$lib/components/workspacePicker'
 	import {
@@ -13,8 +13,8 @@
 	import { goto } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
-	import UnsavedConfirmationModal from '$lib/components/common/confirmationModal/UnsavedConfirmationModal.svelte'
 	import LocalDraftStaleModal from '$lib/components/common/confirmationModal/LocalDraftStaleModal.svelte'
+	import OtherUsersDraftsModal from '$lib/components/common/confirmationModal/OtherUsersDraftsModal.svelte'
 	import type { ScheduleTrigger } from '$lib/components/triggers'
 	import type { Trigger } from '$lib/components/triggers/utils'
 	import { get } from 'svelte/store'
@@ -111,7 +111,7 @@
 
 	let scriptBuilder: ScriptBuilder | undefined = $state(undefined)
 
-	let savedScript: NewScriptWithDraft | undefined = $state(undefined)
+	let savedScript: Script | NewScript | undefined = $state(undefined)
 	let fullyLoaded = $state(false)
 
 	// Remounts ScriptBuilder on nav: false while a reload runs, true once data is
@@ -197,30 +197,58 @@
 	async function loadScript(): Promise<void> {
 		const tok = ++loadScriptToken
 		fullyLoaded = false
+		// `?new_draft=true` (set by `/scripts/add`'s redirect) means we
+		// landed on a fresh `u/{user}/draft_{uuid}` path that's never been
+		// saved. Skip the backend fetch (it would 404), seed an empty
+		// `NewScript` whose path is the user's namespace (NOT the draft
+		// UUID — that's only the storage key), force `initialPath = ''`
+		// so ScriptBuilder opens the metadata drawer on mount, and strip
+		// the single-use flag from the URL.
+		if (page.url.searchParams.get('new_draft') === 'true') {
+			const url = new URL(window.location.href)
+			url.searchParams.delete('new_draft')
+			window.history.replaceState(window.history.state, '', url.toString())
+			const username = get(userStore)?.username ?? ''
+			const seededPath = username ? `u/${username}/` : ''
+			const empty: EditableScript = {
+				path: seededPath,
+				summary: '',
+				description: '',
+				content: '',
+				language: 'bun',
+				schema: {}
+			} as unknown as EditableScript
+			initialPath = ''
+			savedScript = structuredClone(empty)
+			scriptHandle.setDraftAndMeta(empty, {})
+			fullyLoaded = true
+			renderEditor = true
+			return
+		}
 		if (hash) {
 			const scriptByHash = await ScriptService.getScriptByHash({
 				workspace: $workspaceStore!,
 				hash
 			})
 			if (tok !== loadScriptToken) return
-			savedScript = structuredClone($state.snapshot(scriptByHash)) as NewScriptWithDraft
+			savedScript = structuredClone($state.snapshot(scriptByHash))
 			scriptHandle.draft = { ...scriptByHash, parent_hash: hash, lock: undefined }
 		} else {
-			const scriptWithDraft = await ScriptService.getScriptByPathWithDraft({
+			const backendScript = await ScriptService.getScriptByPath({
 				workspace: $workspaceStore!,
-				path: page.params.path ?? ''
+				path: page.params.path ?? '',
+				getDraft: true
 			})
 			if (tok !== loadScriptToken) return
-			savedScript = structuredClone($state.snapshot(scriptWithDraft))
+			if (backendScript.is_draft) {
+				sendUserToast('Loaded your saved draft')
+			}
+			savedScript = structuredClone($state.snapshot(backendScript))
 
 			const localDraft = scriptHandle.draft
 			const previousMeta = scriptHandle.meta
-			const backendDraft = scriptWithDraft.draft
-				? ({ ...scriptWithDraft.draft } as EditableScript)
-				: undefined
 			const newRevs: UserDraftMeta = {
-				remoteRev: scriptWithDraft.hash,
-				remoteDraftRev: scriptWithDraft.draft_created_at
+				remoteRev: backendScript.hash
 			}
 
 			// Compute the fully-baked initial value once so the assignment
@@ -228,10 +256,9 @@
 			// `parent_hash = ...` would count as a second write under
 			// useLocalStorageValue's saveInitialValue=false contract and get
 			// persisted before the user has touched anything.
-			const baseline = (backendDraft ?? (scriptWithDraft as EditableScript)) as EditableScript
 			const bakedBaseline: EditableScript = {
-				...baseline,
-				parent_hash: topHash ?? scriptWithDraft.hash
+				...(backendScript as EditableScript),
+				parent_hash: topHash ?? backendScript.hash
 			}
 
 			if (urlScriptSeed) {
@@ -260,8 +287,7 @@
 				urlScriptSeed = undefined
 				// === END TEMP URL-HASH SYNC branch ===
 			} else if (localDraft != undefined) {
-				const reference = backendDraft ?? scriptWithDraft
-				const referenceClean = cleanValueProperties(reference)
+				const referenceClean = cleanValueProperties(backendScript)
 				const localClean = cleanValueProperties(localDraft)
 				if (orderedJsonStringify(referenceClean) === orderedJsonStringify(localClean)) {
 					// Local matches the saved version — silently drop it and use the saved one.
@@ -283,21 +309,13 @@
 							scriptHandle.setMeta(newRevs, { force: true })
 						}
 						const scriptPath = bakedBaseline.path
-						const hasBackendDraft = !!backendDraft
-						notifyRestoredFromLocal(hasBackendDraft, !scriptWithDraft.draft_only, {
+						notifyRestoredFromLocal(false, true, {
 							onResetToSavedDraft: () => {
 								UserDraft.remove('script', draftPath)
 								scriptHandle.setDraftAndMeta(bakedBaseline, newRevs)
 								applyBaseline(bakedBaseline)
 							},
 							onResetToDeployed: async () => {
-								if (hasBackendDraft) {
-									await DraftService.deleteDraft({
-										workspace: $workspaceStore!,
-										kind: 'script',
-										path: scriptPath
-									})
-								}
 								UserDraft.remove('script', draftPath)
 								// UserDraft.remove only clears localStorage. The entry's
 								// in-memory state is kept alive by this route's handle, so
@@ -309,55 +327,6 @@
 							}
 						})
 					}
-				}
-			} else if (backendDraft) {
-				scriptHandle.setDraftAndMeta(bakedBaseline, newRevs)
-				if (bakedBaseline['primary_schedule']) {
-					savedPrimarySchedule = bakedBaseline['primary_schedule']
-					scriptBuilder?.setPrimarySchedule(savedPrimarySchedule)
-				}
-				scriptBuilder?.setDraftTriggers(bakedBaseline.draft_triggers)
-
-				if (!scriptWithDraft.draft_only) {
-					const reloadAction = async () => {
-						await DraftService.deleteDraft({
-							workspace: $workspaceStore!,
-							kind: 'script',
-							path: bakedBaseline.path
-						})
-						UserDraft.remove('script', draftPath)
-						// UserDraft.remove only clears localStorage. The
-						// scriptHandle's in-memory state still holds the now-
-						// deleted DB draft + its meta — loadScript would treat
-						// it as a local autosave and the staleness check
-						// would fire a spurious "newer version was deployed"
-						// modal because remoteDraftRev moved from "defined"
-						// to "undefined". Drop the in-memory state first.
-						scriptHandle.setDraftAndMeta(undefined, {})
-						goto(`/scripts/edit/${bakedBaseline.path}`)
-						loadScript()
-					}
-					const deployed = cleanValueProperties(scriptWithDraft)
-					const draft = cleanValueProperties(bakedBaseline)
-					sendUserToast('Script loaded from latest saved draft', false, [
-						{
-							label: 'Reset to deployed',
-							callback: reloadAction
-						},
-						{
-							label: 'Show diff',
-							callback: async () => {
-								diffDrawer?.openDrawer()
-								diffDrawer?.setDiff({
-									mode: 'simple',
-									original: deployed,
-									current: draft,
-									title: 'Deployed <> Draft',
-									button: { text: 'Discard draft', onClick: reloadAction }
-								})
-							}
-						}
-					])
 				}
 			} else {
 				scriptHandle.setDraftAndMeta(bakedBaseline, newRevs)
@@ -419,35 +388,12 @@
 
 	let diffDrawer: DiffDrawer | undefined = $state()
 
-	async function restoreDraft() {
-		if (!savedScript || !savedScript.draft) {
-			sendUserToast('Could not restore to draft', true)
-			return
-		}
-		diffDrawer?.closeDrawer()
-		UserDraft.remove('script', draftPath)
-		// Drop the in-memory handle state so loadScript sees no local draft
-		// on the next pass — otherwise the staleness check would compare the
-		// stale in-memory meta against the freshly fetched backend and fire
-		// a spurious modal.
-		scriptHandle.setDraftAndMeta(undefined, {})
-		goto(`/scripts/edit/${savedScript.draft.path}`)
-		loadScript()
-	}
-
 	async function restoreDeployed() {
 		if (!savedScript) {
 			sendUserToast('Could not restore to deployed', true)
 			return
 		}
 		diffDrawer?.closeDrawer()
-		if (savedScript.draft) {
-			await DraftService.deleteDraft({
-				workspace: $workspaceStore!,
-				kind: 'script',
-				path: savedScript.path
-			})
-		}
 		UserDraft.remove('script', draftPath)
 		scriptHandle.setDraftAndMeta(undefined, {})
 		goto(`/scripts/edit/${savedScript.path}`)
@@ -455,13 +401,28 @@
 	}
 </script>
 
-<DiffDrawer bind:this={diffDrawer} {restoreDraft} {restoreDeployed} />
+<DiffDrawer bind:this={diffDrawer} {restoreDeployed} />
 <LocalDraftStaleModal
 	open={staleModalOpen}
 	cause={staleModalCause}
 	onLoadLatest={onStaleLoadLatest}
 	onKeepDraft={onStaleKeepDraft}
 />
+{#if !hash && $workspaceStore && page.params.path}
+	<OtherUsersDraftsModal
+		workspace={$workspaceStore}
+		itemKind="script"
+		path={page.params.path}
+		currentValue={scriptHandle.draft}
+		currentUserEmail={$userStore?.email}
+		{diffDrawer}
+		userHasLocalDraft={UserDraft.has('script', draftPath)}
+		onFork={(otherValue) => {
+			UserDraft.save('script', draftPath, otherValue, { workspace: $workspaceStore })
+			diffDrawer?.closeDrawer()
+		}}
+	/>
+{/if}
 <!-- TEMP URL-HASH SYNC: conflict modal (remove with future PR) -->
 <LocalDraftStaleModal
 	open={urlConflictModalOpen}
@@ -490,17 +451,9 @@
 			if ($workspaceStore) invalidate($workspaceStore, 'script')
 			goto(`/scripts/get/${e.hash}?workspace=${$workspaceStore}`)
 		}}
-		onSaveInitial={(e) => {
-			goto(`/scripts/edit/${e.path}`)
-		}}
 		onSeeDetails={(e) => {
 			goto(`/scripts/get/${e.path}?workspace=${$workspaceStore}`)
 		}}
 		onNavigate={(item) => goto(editPathFor(item))}
-	>
-		<UnsavedConfirmationModal
-			{diffDrawer}
-			getInitialAndModifiedValues={scriptBuilder?.getInitialAndModifiedValues}
-		/>
-	</ScriptBuilder>
+	/>
 {/if}

@@ -1,37 +1,30 @@
 <script lang="ts">
 	import AppEditor from '$lib/components/apps/editor/AppEditor.svelte'
-	import {
-		AppService,
-		type AppWithLastVersion,
-		type AppWithLastVersionWDraft,
-		DraftService
-	} from '$lib/gen'
-	import { workspaceStore } from '$lib/stores'
-	import { cleanValueProperties, orderedJsonStringify, type Value } from '$lib/utils'
+	import { AppService, type AppWithLastVersion } from '$lib/gen'
+	import { userStore, workspaceStore } from '$lib/stores'
+	import { cleanValueProperties, orderedJsonStringify } from '$lib/utils'
 	import { replaceState } from '$app/navigation'
 	import { goto } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
 	import type { App } from '$lib/components/apps/types'
-	import UnsavedConfirmationModal from '$lib/components/common/confirmationModal/UnsavedConfirmationModal.svelte'
 	import LocalDraftStaleModal from '$lib/components/common/confirmationModal/LocalDraftStaleModal.svelte'
+	import OtherUsersDraftsModal from '$lib/components/common/confirmationModal/OtherUsersDraftsModal.svelte'
 	import { stateSnapshot } from '$lib/svelte5Utils.svelte'
+	import { emptyApp } from '$lib/components/apps/editor/appUtils'
+	import { get } from 'svelte/store'
 	import { untrack } from 'svelte'
 	import { page } from '$app/state'
 	import { UserDraft, checkStaleness, type UserDraftMeta } from '$lib/userDraft.svelte'
 	import { notifyRestoredFromLocal } from '$lib/userDraftToast'
 
-	let app = $state(
-		undefined as (AppWithLastVersion & { draft_only?: boolean; value: any }) | undefined
-	)
+	let app = $state(undefined as (AppWithLastVersion & { value: any }) | undefined)
 	let savedApp:
 		| {
 				value: App
-				draft?: any
 				path: string
 				summary: string
 				policy: any
-				draft_only?: boolean
 				custom_path?: string
 		  }
 		| undefined = $state(undefined)
@@ -43,7 +36,7 @@
 	let staleModalOpen = $state(false)
 	let staleModalCause = $state<'draft' | 'version'>('version')
 	let pendingBaseline:
-		| { baseline: AppWithLastVersion & { draft_only?: boolean; value: any }; revs: UserDraftMeta }
+		| { baseline: AppWithLastVersion & { value: any }; revs: UserDraftMeta }
 		| undefined = undefined
 
 	// Backend revs at the most recent `loadApp` — handed to AppEditor as
@@ -80,77 +73,76 @@
 		staleModalOpen = false
 	}
 
-	// `?nodraft=true` is the callers' way of saying "skip the local autosave
-	// on this load." Wipe the UserDraft entry and strip the flag from the
-	// URL synchronously, before any descendant reads it. A plain reload
-	// (no nodraft) restores normally.
-	if (page.url.searchParams.get('nodraft') && typeof window !== 'undefined') {
-		UserDraft.remove('app', path)
-		const url = new URL(window.location.href)
-		url.searchParams.delete('nodraft')
-		window.history.replaceState(window.history.state, '', url.toString())
-	}
-
 	/** Increments per `loadApp` call. Stale loads (e.g. when picker
 	 * navigation races a draft-discard reload) bail at the next checkpoint
 	 * after their captured token no longer matches. */
 	let loadAppToken = 0
 	async function loadApp(): Promise<void> {
 		const tok = ++loadAppToken
-		const app_w_draft = await AppService.getAppByPathWithDraft({
+		// `?new_draft=true` (set by `/apps/add`'s redirect) means we landed
+		// on a fresh `u/{user}/draft_{uuid}` path that's never been saved.
+		// Skip the backend fetch (it would 404), seed an empty app whose
+		// path is the user's namespace (NOT the draft UUID — that's only
+		// the storage key), strip the flag.
+		if (page.url.searchParams.get('new_draft') === 'true') {
+			const url = new URL(window.location.href)
+			url.searchParams.delete('new_draft')
+			window.history.replaceState(window.history.state, '', url.toString())
+			const username = get(userStore)?.username ?? ''
+			const seededPath = username ? `u/${username}/` : ''
+			const emptyValue = emptyApp()
+			app = {
+				summary: '',
+				value: emptyValue as any,
+				path: seededPath,
+				policy: {} as any,
+				custom_path: undefined,
+				versions: [] as any,
+				id: 0 as any,
+				extra_perms: {},
+				created_at: new Date().toISOString(),
+				created_by: '',
+				raw_app: false
+			} as unknown as AppWithLastVersion & { value: any }
+			savedApp = {
+				summary: '',
+				value: emptyValue as any,
+				path: seededPath,
+				policy: {} as any
+			}
+			currentRevs = {}
+			return
+		}
+		const backendApp = await AppService.getAppByPath({
 			path: page.params.path ?? '',
-			workspace: $workspaceStore!
+			workspace: $workspaceStore!,
+			getDraft: true
 		})
 		if (tok !== loadAppToken) return
-		const app_w_draft_: AppWithLastVersionWDraft = structuredClone(stateSnapshot(app_w_draft))
-		savedApp = {
-			summary: app_w_draft_.summary,
-			value: app_w_draft_.value as App,
-			path: app_w_draft_.path,
-			policy: app_w_draft_.policy,
-			draft_only: app_w_draft_.draft_only,
-			draft:
-				app_w_draft_.draft?.['summary'] !== undefined // backward compatibility for old drafts missing metadata
-					? app_w_draft_.draft
-					: app_w_draft_.draft
-						? {
-								summary: app_w_draft_.summary,
-								value: app_w_draft_.draft,
-								path: app_w_draft_.path,
-								policy: app_w_draft_.policy,
-								custom_path: app_w_draft_.custom_path
-							}
-						: undefined,
-			custom_path: app_w_draft_.custom_path
+		if (backendApp.is_draft) {
+			sendUserToast('Loaded your saved draft')
 		}
-
-		// Resolve the app value: backend draft > deployed, then overlay any
-		// local autosave from UserDraft if present.
-		const backendApp = app_w_draft.draft
-			? app_w_draft.summary !== undefined
-				? ({ ...app_w_draft, ...app_w_draft.draft } as AppWithLastVersion & {
-						draft_only?: boolean
-						value: any
-					})
-				: ({ ...app_w_draft, value: app_w_draft.draft } as AppWithLastVersion & {
-						draft_only?: boolean
-						value: any
-					})
-			: app_w_draft
+		const backendApp_ = structuredClone(stateSnapshot(backendApp))
+		savedApp = {
+			summary: backendApp_.summary,
+			value: backendApp_.value as App,
+			path: backendApp_.path,
+			policy: backendApp_.policy,
+			custom_path: backendApp_.custom_path
+		}
 
 		const localDraftValue = UserDraft.get<App>('app', path)
 		const previousMeta = UserDraft.getMeta('app', path)
 		const newRevs: UserDraftMeta = {
-			remoteRev: app_w_draft.versions
-				? app_w_draft.versions[app_w_draft.versions.length - 1]
-				: undefined,
-			remoteDraftRev: app_w_draft.draft_created_at
+			remoteRev: backendApp.versions
+				? backendApp.versions[backendApp.versions.length - 1]
+				: undefined
 		}
 		currentRevs = newRevs
 		if (
 			localDraftValue != undefined &&
 			orderedJsonStringify(cleanValueProperties(localDraftValue)) !==
-				orderedJsonStringify(cleanValueProperties(backendApp.value))
+				orderedJsonStringify(cleanValueProperties(backendApp.value as any))
 		) {
 			const cause = checkStaleness(previousMeta, newRevs.remoteRev, newRevs.remoteDraftRev)
 			if (cause) {
@@ -162,9 +154,7 @@
 					// Legacy entry — backfill meta so the next load can detect staleness.
 					UserDraft.saveMeta('app', path, newRevs)
 				}
-				const appPath = backendApp.path
-				const hasBackendDraft = app_w_draft.draft != undefined
-				notifyRestoredFromLocal(hasBackendDraft, !app_w_draft.draft_only, {
+				notifyRestoredFromLocal(false, true, {
 					onResetToSavedDraft: () => {
 						UserDraft.discard('app', path, undefined)
 						currentRevs = newRevs
@@ -172,15 +162,8 @@
 						redraw++
 					},
 					onResetToDeployed: async () => {
-						if (hasBackendDraft) {
-							await DraftService.deleteDraft({
-								workspace: $workspaceStore!,
-								kind: 'app',
-								path: appPath
-							})
-						}
 						UserDraft.discard('app', path, undefined)
-						goto(`/apps/edit/${appPath}`)
+						goto(`/apps/edit/${backendApp.path}`)
 						await loadApp()
 						redraw++
 					}
@@ -192,35 +175,6 @@
 			// doesn't haunt the next session and use the backend value.
 			if (localDraftValue != undefined) UserDraft.remove('app', path)
 			app = backendApp
-		}
-
-		if (app_w_draft.draft && !app_w_draft.draft_only && localDraftValue == undefined) {
-			const reloadAction = () => {
-				app = app_w_draft
-				redraw++
-			}
-
-			const deployed = cleanValueProperties(app_w_draft as Value)
-			const draft = cleanValueProperties(app ?? {})
-			sendUserToast('app loaded from latest saved draft', false, [
-				{
-					label: 'Reset to deployed',
-					callback: reloadAction
-				},
-				{
-					label: 'Show diff',
-					callback: async () => {
-						diffDrawer?.openDrawer()
-						diffDrawer?.setDiff({
-							mode: 'simple',
-							original: deployed,
-							current: draft,
-							title: 'Deployed <> Draft',
-							button: { text: 'Discard draft', onClick: reloadAction }
-						})
-					}
-				}
-			])
 		}
 	}
 
@@ -239,31 +193,12 @@
 		}
 	})
 
-	async function restoreDraft() {
-		if (!savedApp || !savedApp.draft) {
-			sendUserToast('Could not restore to draft', true)
-			return
-		}
-		diffDrawer?.closeDrawer()
-		UserDraft.discard('app', path, undefined)
-		goto(`/apps/edit/${savedApp.draft.path}`)
-		await loadApp()
-		redraw++
-	}
-
 	async function restoreDeployed() {
 		if (!savedApp) {
 			sendUserToast('Could not restore to deployed', true)
 			return
 		}
 		diffDrawer?.closeDrawer()
-		if (savedApp.draft) {
-			await DraftService.deleteDraft({
-				workspace: $workspaceStore!,
-				kind: 'app',
-				path: savedApp.path
-			})
-		}
 		UserDraft.discard('app', path, undefined)
 		goto(`/apps/edit/${savedApp.path}`)
 		await loadApp()
@@ -287,13 +222,28 @@
 	}
 </script>
 
-<DiffDrawer bind:this={diffDrawer} {restoreDeployed} {restoreDraft} />
+<DiffDrawer bind:this={diffDrawer} {restoreDeployed} />
 <LocalDraftStaleModal
 	open={staleModalOpen}
 	cause={staleModalCause}
 	onLoadLatest={onStaleLoadLatest}
 	onKeepDraft={onStaleKeepDraft}
 />
+{#if $workspaceStore && path}
+	<OtherUsersDraftsModal
+		workspace={$workspaceStore}
+		itemKind="app"
+		{path}
+		currentValue={app?.value}
+		currentUserEmail={$userStore?.email}
+		{diffDrawer}
+		userHasLocalDraft={UserDraft.has('app', path)}
+		onFork={(otherValue) => {
+			UserDraft.save('app', path, otherValue, { workspace: $workspaceStore })
+			diffDrawer?.closeDrawer()
+		}}
+	/>
+{/if}
 
 {#key redraw}
 	{#if app}
@@ -318,19 +268,7 @@
 				initialRevs={currentRevs}
 				replaceStateFn={(path) => replaceState(path, page.state)}
 				gotoFn={(path, opt) => goto(path, opt)}
-			>
-				{#snippet unsavedConfirmationModal({
-					diffDrawer,
-					additionalExitAction,
-					getInitialAndModifiedValues
-				})}
-					<UnsavedConfirmationModal
-						{diffDrawer}
-						{additionalExitAction}
-						{getInitialAndModifiedValues}
-					/>
-				{/snippet}
-			</AppEditor>
+			/>
 		</div>
 	{/if}
 {/key}
