@@ -207,6 +207,35 @@ docker compose up -d
 
 Go to http://localhost - default credentials: `admin@windmill.dev` / `changeme`
 
+> [!NOTE]
+> To run `# docker` scripts (bash scripts with the `# docker` annotation): just give a
+> worker a `*-full` image (ships podman). `# docker` scripts are auto-tagged `docker`
+> (served by default workers out of the box; route them to a dedicated/bigger group
+> with `WORKER_TAGS=docker`). On a worker with **no Docker daemon provided** (no
+> `DOCKER_HOST`, no mounted `/var/run/docker.sock`), Windmill runs each docker job in
+> its own ephemeral **rootless podman**, torn down with the job — no privileged daemon,
+> no host socket, scripts unchanged. Per-job image storage is capped via the
+> `docker_image_storage_size_mb` instance setting (default 8GB). On old kernels (<5.13)
+> also expose `/dev/fuse`. The `*-full` image is also the batteries-included runtime —
+> on top of the base (TS/Bun/Deno, Python, Go) it adds Java, .NET, Ruby, R, Rust,
+> Ansible, and Nushell (plus Oracle/Kerberos in EE). See the default `windmill_worker`
+> notes in
+> [docker-compose.yml](./docker-compose.yml). To use an external/host Docker daemon
+> instead (legacy), provide `DOCKER_HOST` or mount `/var/run/docker.sock`.
+>
+> **Mixed fleets:** `docker` is a default tag, so a base/slim default worker (no podman)
+> can pick up a docker job and fail it ("no Docker daemon… use a `*-full` image"). If not
+> all your default workers use a `*-full` image, route docker jobs to a dedicated
+> `*-full` group with `WORKER_TAGS=docker` rather than relying on the default tag.
+>
+> **Security:** the per-job podman daemon runs outside the worker's nsjail sandbox (only
+> its socket is exposed to the script), so it does **not** extend nsjail's filesystem
+> isolation to containers — a `# docker` script can bind-mount worker-visible paths (e.g.
+> other concurrent job dirs, caches) via the Docker API. Rootless uid-mapping limits this
+> to the unprivileged worker user (a big improvement over privileged dind), but treat
+> docker-capable workers as a trusted-tenant capability and prefer dedicated/per-workspace
+> docker workers on shared multi-tenant fleets.
+
 **Using an external database**: Set `DATABASE_URL` in `.env` to point to your managed Postgres (AWS RDS, GCP Cloud SQL, Azure, Neon, etc.) and set db replicas to 0.
 
 ### Kubernetes (Helm charts)

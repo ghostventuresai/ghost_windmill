@@ -41,8 +41,8 @@ use crate::handle_child::run_future_with_polling_update_job_poller;
 use crate::{
     common::{
         build_args_map, build_command_with_isolation, get_reserved_variables, read_file,
-        read_file_content, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block, start_child_process,
-        OccupancyMetrics, DEV_CONF_NSJAIL,
+        read_file_content, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
+        start_child_process, OccupancyMetrics, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang,
     handle_child::handle_child,
@@ -180,17 +180,6 @@ exit $exit_status
     let _ = write_file(job_dir, "result.out", "")?;
     let _ = write_file(job_dir, "result2.out", "")?;
 
-    // Forward DOCKER_HOST to the bash script when in docker mode so the docker CLI
-    // connects to the right daemon (e.g. a dind sidecar instead of /var/run/docker.sock)
-    let docker_envs: Vec<(&str, String)> = if annotation.docker {
-        ["DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
-            .collect()
-    } else {
-        vec![]
-    };
-
     // Check if this is a regular job (not init or periodic script)
     // Init/periodic scripts need full system access without isolation
     let is_regular_job = job
@@ -203,6 +192,85 @@ exit $exit_status
 
     // Use nsjail if globally enabled OR if script has #sandbox annotation
     let nsjail = (is_sandboxing_enabled() || annotation.sandbox) && is_regular_job;
+
+    // Docker runtime selection: if a Docker daemon is already provided — DOCKER_HOST
+    // set, or the host socket mounted at /var/run/docker.sock — use it (backwards
+    // compatible, unchanged). Otherwise start a per-job rootless podman instance for
+    // this docker job (its own ephemeral daemon, torn down when this guard drops at
+    // the end of the function, so no container it spawns can outlive the job, in any
+    // sandbox mode). Requires podman in the image (the *-full images) — else
+    // start_per_job_podman returns a clear error.
+    // A provided Docker daemon (legacy path) wins over per-job podman. DOCKER_HOST
+    // counts in all modes (a tcp:// dind stays reachable through the jail since the
+    // sandbox doesn't isolate the network). A mounted /var/run/docker.sock only
+    // counts when NOT under nsjail: the bash nsjail proto never bind-mounts the host
+    // socket into the jail, so under nsjail it is unreachable and we must fall back
+    // to the per-job podman socket (which IS mounted in) instead of failing the job.
+    #[cfg(feature = "dind")]
+    let docker_daemon_provided = std::env::var("DOCKER_HOST").is_ok()
+        || (!nsjail && std::path::Path::new("/var/run/docker.sock").exists());
+    #[cfg(feature = "dind")]
+    let per_job_podman: Option<PerJobPodman> = if annotation.docker && !docker_daemon_provided {
+        Some(start_per_job_podman(job_dir, job.id, &job.workspace_id, conn).await?)
+    } else {
+        None
+    };
+
+    // DOCKER_HOST handed to the script's docker CLI when using per-job podman: under
+    // nsjail the per-job socket is bind-mounted into the jail at /tmp/podman.sock
+    // (via {DOCKER_SOCK_MOUNT}); otherwise the script reaches the host socket directly.
+    let docker_host_for_script: Option<String> = {
+        #[cfg(feature = "dind")]
+        {
+            per_job_podman.as_ref().map(|p| {
+                if nsjail {
+                    "unix:///tmp/podman.sock".to_string()
+                } else {
+                    p.docker_host.clone()
+                }
+            })
+        }
+        #[cfg(not(feature = "dind"))]
+        {
+            None
+        }
+    };
+
+    // Forward DOCKER_HOST to the bash script in docker mode: the per-job podman
+    // socket when one was started, else the provided DOCKER_HOST / docker socket.
+    let docker_envs: Vec<(&str, String)> = if annotation.docker {
+        if let Some(dh) = &docker_host_for_script {
+            vec![("DOCKER_HOST", dh.clone())]
+        } else {
+            ["DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]
+                .iter()
+                .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+                .collect()
+        }
+    } else {
+        vec![]
+    };
+
+    // nsjail mount block that exposes the per-job podman socket inside the jail.
+    let docker_sock_mount: String = {
+        #[cfg(feature = "dind")]
+        {
+            per_job_podman
+                .as_ref()
+                .map(|p| {
+                    format!(
+                        "mount {{\n    src: \"{}\"\n    dst: \"/tmp/podman.sock\"\n    is_bind: true\n    rw: true\n}}\n",
+                        p.host_sock
+                    )
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "dind"))]
+        {
+            String::new()
+        }
+    };
+
     let child = if nsjail {
         let nsjail_timeout =
             resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
@@ -219,6 +287,7 @@ exit $exit_status
                     "{TMP_MOUNT_BLOCK}",
                     &resolve_nsjail_tmp_mount_block(job_dir).await,
                 )
+                .replace("{DOCKER_SOCK_MOUNT}", &docker_sock_mount)
                 .replace("{TIMEOUT}", &nsjail_timeout),
         )?;
         let mut cmd_args = vec![
@@ -319,8 +388,11 @@ exit $exit_status
             worker_name,
             occupancy_metrics,
             _killpill_rx,
+            per_job_podman.as_ref().map(|p| p.docker_host.clone()),
         )
         .await;
+        // per_job_podman drops here (after handle_docker_job completes), tearing down
+        // the per-job podman instance so no container outlives the job.
     }
 
     let result_json_path = format!("{job_dir}/result.json");
@@ -369,14 +441,273 @@ async fn rm_container(client: &bollard::Docker, container_id: &str) {
 #[cfg(feature = "dind")]
 /// Connect to the Docker daemon, respecting DOCKER_HOST if set (e.g. for dind sidecar),
 /// otherwise falling back to the default unix socket at /var/run/docker.sock.
-fn connect_docker() -> Result<bollard::Docker, bollard::errors::Error> {
-    if std::env::var("DOCKER_HOST").is_ok() {
+fn connect_docker(docker_host: Option<&str>) -> Result<bollard::Docker, bollard::errors::Error> {
+    if let Some(dh) = docker_host {
+        // Per-job rootless podman: connect to the job's own unix socket.
+        let path = dh.strip_prefix("unix://").unwrap_or(dh);
+        bollard::Docker::connect_with_unix(path, 120, bollard::API_DEFAULT_VERSION)
+    } else if std::env::var("DOCKER_HOST").is_ok() {
         // DOCKER_HOST is set — use it (e.g. tcp://dind:2375 for docker-in-docker)
         bollard::Docker::connect_with_defaults()
     } else {
         // No DOCKER_HOST — use the unix socket (backward compatible default)
         bollard::Docker::connect_with_unix_defaults()
     }
+}
+
+// A per-job rootless podman instance used for docker jobs (any sandbox mode —
+// nsjail, unshare, or none) when no Docker daemon is otherwise provided.
+// The job's docker CLI and handle_docker_job (in the worker) both talk to this
+// one instance's socket; because every container the job can create is registered
+// in this instance's isolated storage, tearing it down (`podman system reset`,
+// which also removes images and the subuid-owned overlay layers — see Drop)
+// guarantees no container outlives the job — even detached or extra ones.
+#[cfg(feature = "dind")]
+struct PerJobPodman {
+    dir: String,
+    host_sock: String,
+    docker_host: String,
+    service: Option<std::process::Child>,
+    // Background task enforcing the soft image-store size cap; aborted on Drop.
+    monitor: Option<tokio::task::JoinHandle<()>>,
+}
+
+// Blocking teardown of a per-job podman instance: `system reset` removes ALL
+// containers AND images in the per-job store and, crucially, deletes the
+// subuid-owned overlay layers a plain `rm -rf` (or `rm -af`, which only touches
+// containers) cannot — preventing a storage leak. Wrapped in `timeout` so a wedged
+// runtime/storage can't hang the caller indefinitely.
+#[cfg(feature = "dind")]
+fn teardown_per_job_podman(dir: String, service: Option<std::process::Child>) {
+    let storage = format!("{dir}/storage");
+    let runroot = format!("{dir}/runroot");
+    let _ = std::process::Command::new("timeout")
+        .args([
+            "30",
+            "podman",
+            "--root",
+            &storage,
+            "--runroot",
+            &runroot,
+            "system",
+            "reset",
+            "--force",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if let Some(mut child) = service {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "dind")]
+impl Drop for PerJobPodman {
+    fn drop(&mut self) {
+        // Stop the soft size-cap monitor first so it can't fire mid-teardown.
+        if let Some(monitor) = self.monitor.take() {
+            monitor.abort();
+        }
+        let dir = std::mem::take(&mut self.dir);
+        let service = self.service.take();
+        // Teardown shells out (`podman system reset`) and can do non-trivial I/O, so
+        // offload it to the blocking pool rather than stalling the Tokio worker thread
+        // this Drop runs on. If we're not on a runtime (e.g. tests), run inline.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || teardown_per_job_podman(dir, service));
+            }
+            Err(_) => teardown_per_job_podman(dir, service),
+        }
+    }
+}
+
+// Default soft cap (MB) for the per-job podman image store when
+// `docker_image_storage_size_mb` is unset. Images are large, so this is generous;
+// an explicit value of 0 (or negative) disables the cap entirely.
+#[cfg(feature = "dind")]
+const DEFAULT_DOCKER_IMAGE_STORAGE_SIZE_MB: i64 = 8192;
+
+// Resolve the soft size cap (bytes) for the per-job image store from the
+// `docker_image_storage_size_mb` instance setting. `None` means uncapped.
+#[cfg(feature = "dind")]
+async fn docker_image_store_limit_bytes() -> Option<u64> {
+    let mb = match *crate::worker::DOCKER_IMAGE_STORAGE_SIZE_MB.read().await {
+        Some(mb) if mb <= 0 => return None, // explicitly disabled
+        Some(mb) => mb,
+        None => DEFAULT_DOCKER_IMAGE_STORAGE_SIZE_MB,
+    };
+    Some(mb as u64 * 1024 * 1024)
+}
+
+// Measure the on-disk size (bytes) of the per-job podman graphroot. The overlay
+// layers are owned by remapped subuids, so a plain `du` as the worker user cannot
+// traverse them — run `du` inside the podman user namespace (`podman unshare`)
+// where those files map back to the caller.
+#[cfg(feature = "dind")]
+async fn podman_store_size_bytes(root: &str, runroot: &str) -> Option<u64> {
+    let out = tokio::process::Command::new("podman")
+        .args([
+            "--root",
+            root,
+            "--runroot",
+            runroot,
+            "unshare",
+            "du",
+            "-sb",
+            root,
+        ])
+        .output()
+        .await
+        .ok()?;
+    std::str::from_utf8(&out.stdout)
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
+}
+
+// Soft size cap for the per-job image store, enforced by polling (the
+// rootless-compatible alternative to a sized tmpfs — a uid-1000 worker cannot
+// mount one). If the graphroot exceeds the limit, log a clear error and tear the
+// runtime down: kill the service so an in-flight `docker pull` fails, and
+// `system reset` to stop any running container and free the space. Soft: a job can
+// overshoot by up to one poll interval of writes before being caught.
+#[cfg(feature = "dind")]
+fn spawn_docker_storage_monitor(
+    root: String,
+    runroot: String,
+    service_pid: Option<u32>,
+    limit_bytes: u64,
+    job_id: Uuid,
+    workspace_id: String,
+    conn: Connection,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let Some(size) = podman_store_size_bytes(&root, &runroot).await else {
+                continue;
+            };
+            if size > limit_bytes {
+                let limit_mb = limit_bytes / (1024 * 1024);
+                let used_mb = size / (1024 * 1024);
+                append_logs(
+                    &job_id,
+                    &workspace_id,
+                    &format!(
+                        "\nERROR: docker image storage for this job reached ~{used_mb}MB, over \
+                         the {limit_mb}MB limit (docker_image_storage_size_mb). Aborting the \
+                         docker runtime — raise the limit or route this job to a worker with \
+                         more disk.\n"
+                    ),
+                    &conn,
+                )
+                .await;
+                if let Some(pid) = service_pid {
+                    let _ = std::process::Command::new("kill")
+                        .arg("-9")
+                        .arg(pid.to_string())
+                        .status();
+                }
+                let _ = std::process::Command::new("podman")
+                    .args([
+                        "--root",
+                        &root,
+                        "--runroot",
+                        &runroot,
+                        "system",
+                        "reset",
+                        "--force",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                break;
+            }
+        }
+    })
+}
+
+// Start a per-job rootless podman service in <job_dir>/podman with isolated
+// storage, returning the host socket path. Inherits the worker's container
+// config (CONTAINERS_CONF etc.) but overrides storage so it is job-scoped. A
+// background monitor enforces a soft size cap on the image store.
+//
+// SECURITY: the daemon runs OUTSIDE the nsjail (only its socket is mounted in), so
+// it does NOT extend nsjail's filesystem isolation to docker containers. A `# docker`
+// script controls this daemon over the Docker API and can bind-mount any path the
+// worker user can read (e.g. `docker run -v /tmp/windmill/...`), reaching other
+// concurrent job dirs / caches that nsjail deliberately hid. Rootless uid-mapping
+// caps the blast radius to the unprivileged worker user (no root-owned secrets), and
+// this is a large improvement over the privileged dind it replaces — but the
+// per-job-podman path is NOT a full filesystem sandbox the way pure nsjail is. Treat
+// docker-capable workers as a trusted-tenant capability; on shared multi-tenant
+// fleets prefer per-workspace/dedicated docker workers so this stays intra-tenant.
+#[cfg(feature = "dind")]
+async fn start_per_job_podman(
+    job_dir: &str,
+    job_id: Uuid,
+    workspace_id: &str,
+    conn: &Connection,
+) -> Result<PerJobPodman, Error> {
+    let dir = format!("{job_dir}/podman");
+    tokio::fs::create_dir_all(&dir).await.map_err(to_anyhow)?;
+    let host_sock = format!("{dir}/podman.sock");
+    let _ = tokio::fs::remove_file(&host_sock).await;
+    let storage = format!("{dir}/storage");
+    let runroot = format!("{dir}/runroot");
+    let service = std::process::Command::new("podman")
+        .args([
+            "--root",
+            &storage,
+            "--runroot",
+            &runroot,
+            "system",
+            "service",
+            "--time=0",
+            &format!("unix://{host_sock}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            Error::ExecutionErr(format!(
+                "no Docker daemon provided (DOCKER_HOST/socket) and failed to start the per-job \
+                 podman runtime: {e}. Use a windmill *-full image (ships podman), or provide a \
+                 Docker daemon via DOCKER_HOST or a mounted /var/run/docker.sock."
+            ))
+        })?;
+    let service_pid = service.id();
+    // Wait (up to ~10s) for the rootless podman service socket to appear.
+    for _ in 0..50 {
+        if tokio::fs::metadata(&host_sock).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // Soft size-cap monitor for the image store (rootless-compatible enforcement).
+    let monitor = docker_image_store_limit_bytes().await.map(|limit_bytes| {
+        spawn_docker_storage_monitor(
+            storage.clone(),
+            runroot.clone(),
+            Some(service_pid),
+            limit_bytes,
+            job_id,
+            workspace_id.to_string(),
+            conn.clone(),
+        )
+    });
+    Ok(PerJobPodman {
+        dir,
+        docker_host: format!("unix://{host_sock}"),
+        host_sock,
+        service: Some(service),
+        monitor,
+    })
 }
 
 #[cfg(feature = "dind")]
@@ -390,10 +721,13 @@ async fn handle_docker_job(
     worker_name: &str,
     occupancy_metrics: &mut OccupancyMetrics,
     killpill_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    // Some(socket) when a per-job rootless podman runs the container;
+    // None to use the provided DOCKER_HOST / default socket (legacy).
+    docker_host: Option<String>,
 ) -> Result<Box<RawValue>, Error> {
     use crate::job_logger::append_logs_with_compaction;
 
-    let client = connect_docker().map_err(to_anyhow)?;
+    let client = connect_docker(docker_host.as_deref()).map_err(to_anyhow)?;
 
     let container_id = job_id.to_string();
     let inspected = client.inspect_container(&container_id, None).await;
@@ -437,8 +771,9 @@ async fn handle_docker_job(
     let (tx, mut rx) = tokio::sync::broadcast::channel::<()>(1);
     let workspace_id2 = workspace_id.to_string();
     let mut killpill_rx = killpill_rx.resubscribe();
+    let docker_host_logs = docker_host.clone();
     let logs = tokio::spawn(async move {
-        let client = connect_docker().map_err(to_anyhow);
+        let client = connect_docker(docker_host_logs.as_deref()).map_err(to_anyhow);
         if let Ok(client) = client {
             let mut log_stream = client.logs(
                 &ncontainer_id,
@@ -506,7 +841,7 @@ async fn handle_docker_job(
         }
     });
 
-    let mem_client = connect_docker().map_err(to_anyhow);
+    let mem_client = connect_docker(docker_host.as_deref()).map_err(to_anyhow);
     let ncontainer_id = container_id.clone();
     let result = run_future_with_polling_update_job_poller(
         job_id,

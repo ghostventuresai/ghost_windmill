@@ -49,27 +49,29 @@ services:
 
     logging: *default-logging
 
-  # Docker-in-Docker sidecar: provides an isolated Docker daemon so user scripts
-  # can run containers without accessing the host Docker socket.
-  dind:
-    image: docker:dind
-    privileged: true
-    restart: unless-stopped
-    environment:
-      DOCKER_TLS_CERTDIR: ""
-    volumes:
-      - dind-data:/var/lib/docker
-    expose:
-      - 2375
-    healthcheck:
-      test: ["CMD", "docker", "info"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    logging: *default-logging
-
   windmill_worker:
     image: ${WM_IMAGE}
+    # --- To run `# docker` scripts (bash scripts with a `# docker` annotation) on
+    #     this worker: comment the `image` line above and uncomment the *-full
+    #     image below. Each docker job then runs in its OWN ephemeral rootless
+    #     podman, torn down with the job — no dind sidecar, no host Docker socket,
+    #     your scripts unchanged. The *-full image also bundles the heavier runtimes
+    #     (Java, .NET, Ruby, R, Rust, Ansible, Nushell). `# docker` scripts are
+    #     auto-tagged `docker` (served by default workers); to send them to a
+    #     dedicated/bigger group instead, run a worker with WORKER_TAGS=docker. ---
+    # image: ghcr.io/windmill-labs/windmill-full:main   # windmill-ee-full:main for EE
+    # On old kernels (<5.13, no native rootless overlay) podman needs fuse-overlayfs;
+    # expose the device then (harmless to keep; auto-provided by `privileged` if the
+    # host has it):
+    # devices:
+    #   - /dev/fuse
+    # Optional hardening: run rootless (a container escape lands as an unprivileged
+    # user) by uncommenting `user` below and `- HOME=/tmp` under environment — the
+    # named cache volumes must then be writable by uid 1000. To use an external/host
+    # Docker daemon instead (legacy): set DOCKER_HOST or mount /var/run/docker.sock.
+    # Cap per-job image storage via the `docker_image_storage_size_mb` instance
+    # setting (default 8GB; the worker aborts a job whose images exceed it).
+    # user: "1000:1000"
     pull_policy: always
     deploy:
       replicas: 3
@@ -86,26 +88,15 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - MODE=worker
       - WORKER_GROUP=default
-      # If running with non-root/non-windmill UID (e.g., user: "1001:1001"),
-      # add: - HOME=/tmp
+      # - HOME=/tmp   # required when running as non-root (see `user` above)
       - FAVOR_UNSHARE_PID=true
-      # Connect to the dind sidecar instead of the host Docker socket
-      - DOCKER_HOST=tcp://dind:2375
     depends_on:
       db:
-        condition: service_healthy
-      dind:
         condition: service_healthy
     # to mount the worker folder to debug, KEEP_JOB_DIR=true and mount /tmp/windmill
     volumes:
       - worker_dependency_cache:/tmp/windmill/cache
       - worker_logs:/tmp/windmill/logs
-      ## WARNING: mounting the host Docker socket grants user scripts full access to
-      ## the host Docker daemon, enabling host filesystem access and privilege escalation.
-      ## Only use this if you fully trust all users who can run scripts.
-      ## To use it, remove the DOCKER_HOST env var and dind depends_on above,
-      ## and uncomment the line below:
-      # - /var/run/docker.sock:/var/run/docker.sock
 
     logging: *default-logging
 
@@ -237,4 +228,3 @@ volumes:
   windmill_index: null
   lsp_cache: null
   caddy_data: null
-  dind-data: null
