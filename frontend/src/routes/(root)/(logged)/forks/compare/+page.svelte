@@ -1,8 +1,10 @@
 <script lang="ts">
 	import CompareWorkspaces from '$lib/components/CompareWorkspaces.svelte'
+	import CompareDrafts from '$lib/components/CompareDrafts.svelte'
 	import { WorkspaceService, type WorkspaceComparison } from '$lib/gen'
+	import { useWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
 	import { page } from '$app/state'
-	import { userWorkspaces, usersWorkspaceStore } from '$lib/stores'
+	import { userWorkspaces, usersWorkspaceStore, workspaceStore } from '$lib/stores'
 	import { untrack } from 'svelte'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
@@ -13,14 +15,63 @@
 	import { switchWorkspace } from '$lib/storeUtils'
 	import { goto } from '$lib/navigation'
 
+	type CompareMode = 'fork' | 'draft'
+
 	let comparison: WorkspaceComparison | undefined = $state(undefined)
 
 	let currentWorkspaceId: string | undefined = $state(
-		page.url.searchParams.get('workspace_id') ?? undefined
+		page.url.searchParams.get('workspace_id') ?? $workspaceStore ?? undefined
 	)
 
 	let currentWorkspaceData = $derived($userWorkspaces.find((w) => w.id === currentWorkspaceId))
 	let parentWorkspaceId = $derived(currentWorkspaceData?.parent_workspace_id)
+	const isFork = $derived(!!parentWorkspaceId && currentWorkspaceId?.startsWith('wm-fork-'))
+
+	// Mode is seeded from the URL (?mode=draft|fork). When absent it defaults to
+	// fork in a fork workspace, draft otherwise — resolved once the workspace list
+	// has loaded (so `isFork` is known).
+	const urlMode = page.url.searchParams.get('mode')
+	let mode = $state<CompareMode>(urlMode === 'draft' || urlMode === 'fork' ? urlMode : 'fork')
+	let modeResolved = $state(urlMode === 'draft' || urlMode === 'fork')
+
+	// Which fork direction to restore when switching back from draft mode. The
+	// merged toggle (CompareModeToggle, rendered inside each card) reports its
+	// selection here; the page only swaps which comparison component is shown.
+	let forkDirection = $state<'deploy_to' | 'update'>('deploy_to')
+
+	function selectMode(v: 'deploy_to' | 'update' | 'draft') {
+		if (v === 'draft') {
+			mode = 'draft'
+		} else {
+			forkDirection = v
+			mode = 'fork'
+		}
+	}
+
+	// Draft count drives the "Deployed ↔ draft" toggle badge. Reads the shared
+	// Workspace Drafts resource — count ≡ the draft list, and it refreshes itself
+	// when a deploy/discard invalidates the workspace.
+	const drafts = useWorkspaceDrafts(() => currentWorkspaceId)
+	const draftCount = $derived(drafts.count)
+
+	// Per-direction counts for the merged toggle badges. Deployable = items ahead
+	// (fork has changes the parent lacks); updateable = items behind. Computed
+	// here so they show on the toggle in draft mode too (where CompareDrafts has
+	// no comparison data of its own). Typed helpers avoid a $state `never`
+	// inference quirk on `comparison` inside $derived.
+	function countDir(c: WorkspaceComparison | undefined, dir: 'ahead' | 'behind'): number {
+		return c?.diffs.filter((d) => d[dir] > 0).length ?? 0
+	}
+	const deployCount = $derived(countDir(comparison, 'ahead'))
+	const updateCount = $derived(countDir(comparison, 'behind'))
+
+	$effect(() => {
+		if (modeResolved || !currentWorkspaceData) return
+		untrack(() => {
+			mode = isFork ? 'fork' : 'draft'
+			modeResolved = true
+		})
+	})
 
 	async function checkForChanges() {
 		if (!currentWorkspaceId || !parentWorkspaceId) {
@@ -44,6 +95,21 @@
 
 		untrack(() => checkForChanges())
 	})
+
+	// Refresh the *fork comparison* after a child mutates state (deploy / update /
+	// discard). The Draft Count refreshes itself (the mutation invalidates the
+	// Workspace Drafts resource). The fork comparison (workspace_diff) is
+	// recomputed *asynchronously* (~hundreds of ms after the action), so an
+	// immediate re-fetch returns the pre-change diff — re-poll a few times to let
+	// the tally catch up.
+	let comparisonPollTimers: ReturnType<typeof setTimeout>[] = []
+	function refreshCounts() {
+		checkForChanges()
+		comparisonPollTimers.forEach(clearTimeout)
+		comparisonPollTimers = [800, 1800, 3500].map((delay) =>
+			setTimeout(() => checkForChanges(), delay)
+		)
+	}
 
 	// Fork lifecycle actions — placed in the page header so they're available
 	// regardless of merge state. Both go through a confirmation modal because
@@ -99,14 +165,15 @@
 			acting = false
 		}
 	}
-
-	const isFork = $derived(!!parentWorkspaceId && currentWorkspaceId?.startsWith('wm-fork-'))
 </script>
 
 <CenteredPage>
-	<PageHeader title="Merge workspaces">
-		{#if isFork}
-			<div class="flex flex-row gap-2 items-center">
+	<PageHeader title="Compare workspaces">
+		<div class="flex flex-row gap-2 items-center">
+			<!-- The merged compare toggle (fork direction + deployed↔draft) now lives
+			     inside each comparison card; only the fork lifecycle actions remain
+			     in the page header. -->
+			{#if isFork}
 				<Button
 					variant="default"
 					color="light"
@@ -127,15 +194,35 @@
 				>
 					Delete fork
 				</Button>
-			</div>
-		{/if}
+			{/if}
+		</div>
 	</PageHeader>
-	{#if currentWorkspaceId && parentWorkspaceId}
-		<CompareWorkspaces {currentWorkspaceId} {parentWorkspaceId} {comparison} />
-	{/if}
 	{#if !currentWorkspaceId}
 		No workspace selected
-	{:else if !parentWorkspaceId}
+	{:else if mode === 'draft'}
+		<CompareDrafts
+			{currentWorkspaceId}
+			onChanged={refreshCounts}
+			{isFork}
+			parentWorkspaceId={parentWorkspaceId ?? undefined}
+			{deployCount}
+			{updateCount}
+			{draftCount}
+			onModeSelected={selectMode}
+		/>
+	{:else if parentWorkspaceId}
+		<CompareWorkspaces
+			{currentWorkspaceId}
+			{parentWorkspaceId}
+			{comparison}
+			initialMergeIntoParent={forkDirection === 'deploy_to'}
+			{deployCount}
+			{updateCount}
+			{draftCount}
+			onChanged={refreshCounts}
+			onModeSelected={selectMode}
+		/>
+	{:else}
 		workspace {currentWorkspaceId} has no parent workspace
 	{/if}
 </CenteredPage>

@@ -32,6 +32,8 @@
 
 		// Callbacks
 		onToggleItem?: (item: DeployableItem) => void
+		/** Replace the whole selection with just this item (plain row click). */
+		onSelectOnly?: (item: DeployableItem) => void
 		onSelectAll?: () => void
 		onDeselectAll?: () => void
 	}
@@ -49,12 +51,55 @@
 		itemActions,
 		footer,
 		onToggleItem,
+		onSelectOnly,
 		onSelectAll,
 		onDeselectAll
 	}: Props = $props()
 
 	let selectableItems = $derived(items.filter(selectablePredicate))
 	let hasSelectableItems = $derived(selectableItems.length > 0)
+
+	function isPickable(item: DeployableItem): boolean {
+		return selectablePredicate(item) && deploymentStatus[item.key]?.status !== 'deployed'
+	}
+
+	// Multi-select anchor (index of the last row whose selection was changed),
+	// for shift-click range selection like classic list/file pickers.
+	let anchorIndex: number | null = $state(null)
+
+	function handleSelect(item: DeployableItem, index: number, e?: Event) {
+		const me = e as MouseEvent | KeyboardEvent | undefined
+		const shift = me?.shiftKey ?? false
+		// metaKey (⌘) / ctrlKey toggle a single row in/out without disturbing the
+		// rest, classic-file-picker style.
+		const toggleMod = (me?.metaKey || me?.ctrlKey) ?? false
+		// The checkbox itself fires a `change` event (no modifier keys); there it
+		// must behave like a checkbox — toggle, never collapse to a single row.
+		const fromCheckbox = e?.type === 'change'
+
+		if (shift && anchorIndex !== null) {
+			// Shift+click: extend selection across the range from the anchor to the
+			// clicked row (selects pickable, not-yet-selected items; leaves the
+			// anchor where it was so further shift-clicks keep extending).
+			const lo = Math.min(anchorIndex, index)
+			const hi = Math.max(anchorIndex, index)
+			for (let i = lo; i <= hi; i++) {
+				const it = items[i]
+				if (it && isPickable(it) && !selectedItems.includes(it.key)) {
+					onToggleItem?.(it)
+				}
+			}
+			return
+		}
+		if (toggleMod || fromCheckbox || !onSelectOnly) {
+			// Cmd/Ctrl+click (or the checkbox): add/remove this row only.
+			onToggleItem?.(item)
+		} else {
+			// Plain row click: select just this row, replacing the prior selection.
+			onSelectOnly(item)
+		}
+		anchorIndex = index
+	}
 </script>
 
 <div class="flex flex-col h-full">
@@ -73,9 +118,10 @@
 	{#if items.length > 0}
 		<!-- Select all row -->
 		<div class="px-4 py-2 flex items-center justify-between">
-			<div
+			<label
 				class="flex items-center gap-2 text-secondary text-xs"
 				class:opacity-50={!hasSelectableItems}
+				class:cursor-pointer={hasSelectableItems}
 			>
 				<input
 					type="checkbox"
@@ -84,13 +130,13 @@
 					onchange={allSelected ? onDeselectAll : onSelectAll}
 					class="rounded max-w-4 w-full"
 				/> Select all
-			</div>
+			</label>
 		</div>
 
 		<!-- Items list -->
 		<div class="overflow-y-auto">
 			<div class="border rounded-md bg-surface-tertiary">
-				{#each items as item (item.key)}
+				{#each items as item, index (item.key)}
 					{@const isSelectable = selectablePredicate(item)}
 					{@const isSelected = selectedItems.includes(item.key)}
 					{@const status = deploymentStatus[item.key]}
@@ -98,10 +144,11 @@
 
 					<Row
 						isSelectable={isSelectable && !isDeployed}
+						selectOnRowClick={true}
 						alignWithSelectable={true}
 						disabled={!isSelectable}
 						selected={isSelected && !isDeployed}
-						onSelect={() => onToggleItem?.(item)}
+						onSelect={(e) => handleSelect(item, index, e)}
 						path={item.kind !== 'resource' &&
 						item.kind !== 'variable' &&
 						item.kind !== 'resource_type'

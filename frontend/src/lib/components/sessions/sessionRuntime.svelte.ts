@@ -627,6 +627,7 @@ function createRuntime(session: Session): SessionRuntime {
 				setTimeout(() => void refreshForkComparisonNow(), 2200)
 			]
 		},
+
 		dispose() {
 			for (const t of forkRefreshTimers) clearTimeout(t)
 			forkRefreshTimers = []
